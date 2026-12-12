@@ -12,6 +12,7 @@ HUD 或暂停菜单的「飞往成都」与 `/?region=chengdu` 从天府广场�
 uv run --script scripts/prepare-streets.py "$TMPDIR/chengdu-streets"
 uv run --script scripts/prepare-street-imagery.py
 uv run --script scripts/prepare-street-landscape.py "$TMPDIR/chengdu-streets/sichuan-261101.osm.pbf"
+uv run --script scripts/prepare-building-use.py "$TMPDIR/chengdu-streets/sichuan-261101.osm.pbf"
 node scripts/prepare-skyline.mjs
 ```
 
@@ -27,7 +28,7 @@ The globe's steering, throttle, boost, pitch, camera, sound, day/night and touch
 
 - The atlas covers 102.90–104.96° E, 29.98–31.48° N. This buffered rectangle contains all of OSM Chengdu relation 2110264 and its twenty level-six subareas. The HUD distinguishes the neighbouring area outside the city. At the edge of the buffered chart the aircraft turns back towards Chengdu.
 - The Copernicus GLO-90 surface model uses WGS84 horizontal coordinates and EGM2008 metre heights. Nine one-degree tiles are area-averaged to 241 × 193 vertex samples (roughly 820 × 870 metres). Terrain triangles and ground-clearance interpolation share those samples and diagonal. The renderer exaggerates relief 2.2×. Mountain summits and narrow valleys are smoothed.
-- The chart uses the 3072 × 2592 WorldCover class map with OSM overlays. Flight uses nine 2021 ESA WorldCover Sentinel-2 median RGB tiles resampled to 4096 × 3456 (about 48 m per texel), with the central 12 × 12 km September 2026 scene blended in at 10 m. The street tiles use the same regional backdrop beyond the central image. The skyline contains the 4,107 street footprints whose recorded or estimated height reaches 30 m. The two airports use OSM terminal footprints and runway axes. Roof finishes, facades, the covered gallery, the TV tower and tree crowns are illustrative.
+- The chart uses the 3072 × 2592 WorldCover class map with OSM overlays. Flight uses nine 2021 ESA WorldCover Sentinel-2 median RGB tiles resampled to 4096 × 3456 (about 48 m per texel), with the central 12 × 12 km September 2026 scene blended in at 10 m. The street tiles use the same regional backdrop beyond the central image. The skyline contains the 4,108 street footprints whose recorded or estimated height reaches 30 m. The two airports use OSM terminal footprints and runway axes. Roof finishes, facades, the covered gallery, the TV tower and tree crowns are illustrative.
 - Central street landscape details use mapped OSM tree nodes, tree rows, fountains, sports areas and planted areas. Spacing along a mapped row and crown dimensions are illustrative. River shading combines the original wave texture, distance to a mapped bank and viewing angle. No bathymetric observations are available. Directional shadows follow the building geometry.
 - The 2026-01-01 Geofabrik Sichuan OSM snapshot supplies city and county polygons, river and canal axes, arterial roads, expressways, runway and airport features. Widths are exaggerated for legibility. Regional names and waypoint coordinates are in `src/chengdu-geo.js`. West, east, north, south and lake routes can be flown freely in either direction.
 - All layers use WGS84 longitude/latitude. The local plane uses kilometres east and south about 104° E, 30.7° N, with longitude scale fixed at 30.7° N. Geographic distance readouts use spherical great-circle distance. No GCJ-02 or BD-09 offset is applied. The world globe keeps its original Unity-axis reflection.
@@ -54,3 +55,9 @@ The script checks the SHA-256 of each input against `public/assets/chengdu/sourc
 The default sun is low in the northwest in both Chengdu views. Light direction is fixed in local coordinates during a turn. The sky, cloud density, reflections, facade panels, illuminated rooms and lamp spacing are illustrative. Arterial light pools follow the road records. Regional night lighting uses the existing chart colours for built-up areas and major roads. These are visual cues only. No new elevation, land-use, building or collision records are inferred.
 
 Touch devices and constrained hardware use a smaller shadow map, fewer cloud samples and a lower pixel budget. All three modes adjust the render buffer after sustained slow frames. The chart and HUD keep their own resolution.
+
+### 成都近景
+
+中心 12 × 12 公里内，`building-use.gzdata` 按瓦片存放建筑用途字符串和补充高度表，顺序只计街区包中的 b 记录。重制街区包后应同步重制用途表和天际线。脚本按米取整后匹配不分方向的外环边集，跳过重合的 OSM 轮廓。r、h、o、m、s 分别对应公寓等住宅、独立或联排住房、办公及商业酒店、零售、棚顶及厂库。其余用短横标识，按占地和高度选择示意立面。原包高度与层数优先，补充表只为缺值的 [OSM way 1195283945](https://www.openstreetmap.org/way/1195283945) 采用约 60 米的标注。屋面机房与栏杆不参与飞行计算。
+
+树点和树列保留，沿部分道路和有名称的公园范围示意补植，排除本瓦片的建筑、水面、道路和球场等。树种、株距、车道数、路口标线、固定车辆和灯位均属示意。桥面沿用街区包外环，安顺廊桥两组坡屋顶参考[设计方访谈](https://www.cdmedi.com/contents/50/458.html)，拱洞不开放穿行。全域以 `arteries.gzdata` 的中心城区道路和桥轴线绘制道路及绿带，林地纹理依据现有 WorldCover 图。所有运行时资源随站点发布。

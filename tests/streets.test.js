@@ -143,3 +143,52 @@ test('street backdrop patches preserve each DEM cell and enclose the rendered te
   }
   assert.equal(cells.size, (cols - 1) * (rows - 1));
 });
+
+test('building uses stay aligned with each central pack and only fill missing heights', async () => {
+  const { facadePlan } = await import('../src/street-facade.js');
+  const uses = JSON.parse(gunzipSync(file('building-use.gzdata')));
+  let mapped = 0,
+    corrected = 0;
+  for (const [key, [types, heights]] of Object.entries(uses)) {
+    const [i, j] = key.split(',').map(Number);
+    const buildings = records(i * index.size, j * index.size).filter((row) => row[0] === 'b');
+    assert.equal(types.length, buildings.length, key);
+    mapped += types.replaceAll('-', '').length;
+    for (const [ordinal, h] of Object.entries(heights)) {
+      assert.deepEqual(buildings[ordinal][2], [8, 0]);
+      assert.equal(h, 60);
+      corrected++;
+    }
+  }
+  assert.equal(mapped, 26041);
+  assert.equal(corrected, 1);
+  assert.equal(facadePlan('r', 2800, 93, 2, 4).floors, 29);
+  assert.equal(facadePlan('r', 2800, 93, 2, 4).style, 2);
+  assert.equal(facadePlan('m', 800, 15, 1, 4).style, 5);
+  assert.equal(facadePlan('-', 600, 8, 0, 1).style, 1);
+});
+
+test('junctions use incident road segments and ignore grade-separated crossings', async () => {
+  const { roadSegments } = await import('../src/street-detail.js');
+  const segments = roadSegments([
+    ['motor', '', 13, [[0, 0, 10, 0, 20, 0]]],
+    ['main', '', 10, [[10, 0, 10, 50]]],
+    ['bridge', '', 12, [[5, -5, 5, 5]]],
+  ]);
+  assert.equal(segments[0].b.count, 3);
+  assert.equal(segments[3].a.count, 1);
+  assert.equal(segments[3].b.count, 1);
+});
+
+test('the two views share the covered bridge axis and its clearance envelope', async () => {
+  const { coveredBridge, bridgeCentre } = await import('../src/chengdu-bridge.js');
+  const deck = records(...bridgeCentre).find((r) => r[0] === 'deck' && r[1] === '安顺廊桥')[3][0];
+  for (let axis = 0; axis < 2; axis++) {
+    const points = deck.filter((_, i) => i % 2 === axis);
+    assert.equal(points.reduce((a, b) => a + b) / points.length, bridgeCentre[axis] % index.size);
+  }
+  const bridge = coveredBridge({ value: 0 });
+  bridge.geometry.computeBoundingBox();
+  assert.ok(bridge.geometry.boundingBox.max.y <= 12);
+  assert.ok(bridge.geometry.boundingBox.max.y > 11);
+});

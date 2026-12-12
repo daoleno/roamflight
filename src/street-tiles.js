@@ -1,3 +1,6 @@
+import { bridgeCentre, coveredBridge } from './chengdu-bridge.js';
+import { streetDetail } from './street-detail.js';
+import { facadePlan, facadeShader } from './street-facade.js';
 import { skyReflection } from './flight-sky.js';
 import * as T from 'three';
 import { gunzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
@@ -112,6 +115,14 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     motor: '#53585d',
     bridge: '#928b80',
   };
+  ctx.strokeStyle = '#aaa598';
+  ctx.globalAlpha = 0.87;
+  for (const [kind, , width, rings] of records) {
+    if (!['main', 'motor', 'street'].includes(kind)) continue;
+    trace(ctx, rings, false);
+    ctx.lineWidth = width + (kind === 'street' ? 2.7 : 5.5);
+    ctx.stroke();
+  }
   for (const type of order)
     for (const [kind, , width, rings] of records) {
       if (type !== kind || kind === 'water' || kind === 'river') continue;
@@ -137,12 +148,6 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
             glow.lineWidth = width;
             glow.stroke();
           }
-          ctx.globalAlpha = 0.82;
-          ctx.lineWidth = 0.64;
-          ctx.setLineDash([6, 5]);
-          ctx.strokeStyle = '#cec6a2';
-          ctx.stroke();
-          ctx.setLineDash([]);
         }
       }
     }
@@ -191,39 +196,6 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     }
     ctx.globalAlpha = 1;
   }
-  let foliage, trunks;
-  if (trees.length) {
-    foliage = new T.InstancedMesh(
-      new T.IcosahedronGeometry(1, 1),
-      new T.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
-      trees.length,
-    );
-    const vertices = foliage.geometry.attributes.position;
-    for (let i = 0; i < vertices.count; i++) {
-      const p = new T.Vector3().fromBufferAttribute(vertices, i);
-      p.multiplyScalar(0.98 + 0.14 * Math.sin(p.x * 34 + p.y * 45 + p.z * 63));
-      vertices.setXYZ(i, p.x, p.y, p.z);
-    }
-    trunks = new T.InstancedMesh(
-      new T.CylinderGeometry(0.15, 0.24, 3.8, 5),
-      new T.MeshLambertMaterial({ color: 0x534a3c }),
-      trees.length,
-    );
-    const crown = new T.Object3D();
-    for (const [index, [x, z]] of trees.entries()) {
-      const radius = 2.6 + Math.abs((x + z) % 11) * 0.11;
-      const base = ground(ox + x, oz + z);
-      trunks.setMatrixAt(index, new T.Matrix4().makeTranslation(x, base + 1.9, z));
-      crown.position.set(x, base + radius + 1.8, z);
-      crown.scale.set(radius, radius * 1.14, radius);
-      crown.rotation.y = x;
-      crown.updateMatrix();
-      foliage.setMatrixAt(index, crown.matrix);
-      foliage.setColorAt(index, new T.Color([0x4d633c, 0x667e43, 0x405c44, 0x728249][index % 4]));
-    }
-    foliage.castShadow = foliage.receiveShadow = true;
-    group.add(foliage, trunks);
-  }
   let waterMap;
   {
     // Green denotes mapped water, red its bank. Omit artificial clipping edges at tile borders.
@@ -271,8 +243,18 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
       }
       m.restore();
     }
-    for (const [kind, , width, rings] of records)
+    for (const [kind, name, width, rings] of records)
       if (kind === 'deck' || kind === 'bridge') {
+        // Retain the water through all three arches, including under the second unnamed footpath.
+        if (
+          name === '安顺廊桥' ||
+          (kind === 'bridge' &&
+            width < 4 &&
+            rings.every((path) =>
+              path.every((v, n) => Math.abs(v + (n % 2 ? oz : ox) - bridgeCentre[n % 2]) < 45),
+            ))
+        )
+          continue;
         trace(m, rings, kind === 'deck');
         m.fillStyle = m.strokeStyle = 'black';
         m.lineWidth = width;
@@ -292,6 +274,32 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
   for (let k = 0; k < pos.count; k++)
     pos.setY(k, ground(ox + pos.getX(k), oz + pos.getZ(k)) + 0.35);
   groundGeom.computeVertexNormals();
+  // Interpolate the actual rendered tile triangles, including their diagonal.
+  const surface = (x, z) => {
+    const u = T.MathUtils.clamp((x * 8) / size, 0, 8),
+      v = T.MathUtils.clamp((z * 8) / size, 0, 8);
+    const col = Math.min(7, Math.floor(u)),
+      row = Math.min(7, Math.floor(v)),
+      k = row * 9 + col;
+    const a = u - col,
+      b = v - row;
+    return a + b <= 1
+      ? pos.getY(k) * (1 - a - b) + pos.getY(k + 1) * a + pos.getY(k + 9) * b
+      : pos.getY(k + 10) * (a + b - 1) + pos.getY(k + 9) * (1 - a) + pos.getY(k + 1) * (1 - b);
+  };
+  const detail = streetDetail({
+    records,
+    landscape,
+    trees,
+    ground: surface,
+    size,
+    trace,
+    inside,
+    grain: environment.grain,
+    light: environment.light,
+    night: lighting.night,
+  });
+  group.add(detail.group);
   const texture = new T.CanvasTexture(canvas);
   texture.colorSpace = T.SRGBColorSpace;
   texture.anisotropy = 4;
@@ -322,7 +330,8 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         `#include <map_fragment>
       vec3 bank=texture2D(riverMask,vMapUv).rgb;
       float grain=texture2D(waves,groundWorld.xz*.057).x-.5;
-      diffuseColor.rgb*=1.+grain*.43;
+      diffuseColor.rgb=diffuseColor.rgb*(1.+grain*.43)+vec3(.043,.049,.047);
+      totalEmissiveRadiance+=vec3(.012,.015,.019)*(1.-night)*(1.-bank.g);
       totalEmissiveRadiance+=vec3(.51,.28,.115)*night*bank.b*(1.-bank.g);
       if(bank.g>.01){
         vec2 uv=groundWorld.xz;
@@ -346,14 +355,18 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     facade = [],
     hulls = [],
     labels = [];
-  let faceHeight = 0,
+  let gallery;
+  const [uses, heights] = environment.buildingUse[i + ',' + j] || ['', {}];
+  let ordinal = -1,
+    floors = 0,
+    storey = 1,
     baseY = 0,
     style = 0,
     bay = 4;
   function tri(p, q, r, c, uvs) {
     coords.push(...p, ...q, ...r);
     for (const [index, vertex] of [p, q, r].entries())
-      facade.push(uvs ? uvs[index] / bay : 0, vertex[1] - baseY, uvs ? faceHeight : 0, style);
+      facade.push(uvs ? uvs[index] : 0, (vertex[1] - baseY) / storey, uvs ? floors : 0, style);
     for (let i = 0; i < 3; i++) colors.push(c.r, c.g, c.b);
   }
   const roof = new T.Color(),
@@ -377,8 +390,9 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
       continue;
     }
     if (kind !== 'b' && !(kind === 'deck' && name === '安顺廊桥')) continue;
+    if (kind === 'b') ordinal++;
     const bridge = kind === 'deck',
-      h = bridge ? 12 : attr[0];
+      h = bridge ? 12 : (heights[ordinal] ?? attr[0]);
     const outline = rings[0];
     if (outline.length < 6) continue;
     const vectors = rings.map((r) => {
@@ -399,83 +413,32 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
       zmax,
       rings,
       height: h,
-      mode: bridge ? 4 : attr[1],
+      mode: bridge ? 4 : heights[ordinal] ? 5 : attr[1],
       top: base + h,
     });
+    if (bridge) {
+      gallery = coveredBridge(lighting.night);
+      gallery.position.set(bridgeCentre[0] - ox, base, bridgeCentre[1] - oz);
+      group.add(gallery);
+      continue;
+    }
     const museum = ox + xmin < 5844 && ox + xmax > 5844 && oz + zmin < 4485 && oz + zmax > 4485;
     const seed = Math.abs(
       Math.imul(Math.round(ox + xmin), 31) ^ Math.imul(Math.round(oz + zmin), 97),
     );
-    style = bridge || museum ? 0 : h <= 12 ? 1 : h < 48 ? 2 : 3 + (seed % 2);
-    bay = style === 1 ? 3.6 : style === 2 ? 4.2 : 2.9 + (seed % 4) * 0.32;
-    faceHeight = h;
+    const area =
+      Math.abs(T.ShapeUtils.area(vectors[0])) -
+      vectors.slice(1).reduce((n, v) => n + Math.abs(T.ShapeUtils.area(v)), 0);
+    const plan = facadePlan(uses[ordinal], area, h, attr[1], seed);
+    style = museum ? 0 : plan.style + (seed % 128) / 128;
+    bay = plan.bay;
+    floors = style ? plan.floors : 0;
+    storey = h / plan.floors;
     baseY = base;
-    roof.setHex(
-      bridge ? 0x674b3d : museum ? 0x998568 : [0xa5a6a0, 0x949c9c, 0xb5b1a5, 0xaca49a][seed % 4],
-    );
-    wall.setHex(
-      bridge
-        ? 0xaa7953
-        : museum
-          ? 0xae9065
-          : style >= 3
-            ? [0x9eafb1, 0x97a6a8, 0xb3b7af][seed % 3]
-            : [0xc9bfb0, 0xb9b8ad, 0xc9cbbe, 0xb9afa4][seed % 4],
-    );
-    // The mapped Anshun deck supports a two-storey covered gallery. Dimensions above the deck are illustrative.
-    const deckTop = bridge ? 3.5 : h;
-    if (bridge) {
-      const theta = Math.atan2(7981.28 - 7957.39, 6242.95 - 6166.9);
-      const at = (along, across, height) => [
-        7969.34 - ox + along * Math.sin(theta) + across * Math.cos(theta),
-        base + height,
-        6204.93 - oz - along * Math.cos(theta) + across * Math.sin(theta),
-      ];
-      const quad = (a, b, c, d, color) => {
-        tri(a, b, c, color);
-        tri(a, c, d, color);
-      };
-      for (const side of [-1, 1]) {
-        // Open gallery bays sit inside the existing documented illustrative envelope.
-        for (let along = -36; along <= 36; along += 6) {
-          quad(
-            at(along - 0.42, side * 6.5, 3.5),
-            at(along + 0.42, side * 6.5, 3.5),
-            at(along + 0.42, side * 6.5, 9.5),
-            at(along - 0.42, side * 6.5, 9.5),
-            wall,
-          );
-        }
-        quad(
-          at(-37, side * 6.5, 3.5),
-          at(37, side * 6.5, 3.5),
-          at(37, side * 6.5, 4.5),
-          at(-37, side * 6.5, 4.5),
-          wall,
-        );
-        for (const [eave, ridge, width] of [
-          [7, 9, 8.5],
-          [9.4, 12, 7.8],
-        ]) {
-          quad(
-            at(-38, side * width, eave),
-            at(38, side * width, eave),
-            at(35, 0, ridge),
-            at(-35, 0, ridge),
-            roof,
-          );
-        }
-        quad(
-          at(side * 37, -6.5, 3.5),
-          at(side * 37, 6.5, 3.5),
-          at(side * 37, 6.5, 9.5),
-          at(side * 37, -6.5, 9.5),
-          wall,
-        );
-      }
-    }
+    roof.setHex(museum ? 0x998568 : plan.roof);
+    wall.setHex(museum ? 0xae9065 : plan.wall);
     for (const [a, b, c] of T.ShapeUtils.triangulateShape(vectors[0], vectors.slice(1))) {
-      tri(...[a, c, b].map((k) => [vs[k].x, base + deckTop, vs[k].y]), roof);
+      tri(...[a, c, b].map((k) => [vs[k].x, base + h, vs[k].y]), roof);
     }
     for (const ring of vectors)
       for (let k = 0; k < ring.length; k++) {
@@ -483,29 +446,58 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
           b = ring[(k + 1) % ring.length];
         const p = [a.x, base, a.y],
           q = [b.x, base, b.y],
-          r = [b.x, base + deckTop, b.y],
-          s = [a.x, base + deckTop, a.y];
-        const length = a.distanceTo(b);
+          r = [b.x, base + h, b.y],
+          s = [a.x, base + h, a.y];
+        const length = Math.max(1, Math.round(a.distanceTo(b) / bay));
         tri(p, q, r, wall, [0, length, length]);
         tri(p, r, s, wall, [0, length, 0]);
       }
-    if (!bridge) {
-      trace(ctx, rings, true);
-      ctx.save();
-      // Broad contact falloff at the actual footprint, including courtyard walls.
-      ctx.strokeStyle = 'rgba(18,23,32,.22)';
-      ctx.lineWidth = 7;
-      ctx.stroke();
-      ctx.clip('evenodd');
-      ctx.strokeStyle = 'rgba(64,61,55,.75)';
-      ctx.lineWidth = 3.3;
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(226,223,208,.95)';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.restore();
+    if (style && area > 290 && h >= 6 && (h >= 14 || seed % 3 === 0)) {
+      // Keep mechanical equipment off courtyards and narrow roofs.
+      style = 0;
+      const x = (xmin + xmax) / 2,
+        z = (zmin + zmax) / 2;
+      const tint = new T.Color(0xb7b7ac);
+      for (let n = 0; n < (h >= 20 ? 3 : 1); n++) {
+        const cx = x + [0, 5, -5][n],
+          w = n ? 1.1 : 2.4,
+          d = n ? 1.8 : 3.2;
+        const corners = [
+          [-w, -d],
+          [w, -d],
+          [w, d],
+          [-w, d],
+        ].map(([a, b]) => [cx + a, base + h, z + b]);
+        if (
+          !corners.every(
+            ([a, , b]) => inside(a, b, outline) && !rings.slice(1).some((r) => inside(a, b, r)),
+          )
+        )
+          continue;
+        const lid = corners.map(([a, y, b]) => [a, y + (n ? 1.1 : 1.9), b]);
+        tri(lid[0], lid[1], lid[2], tint);
+        tri(lid[0], lid[2], lid[3], tint);
+        for (let k = 0; k < 4; k++) {
+          const next = (k + 1) % 4;
+          tri(corners[k], corners[next], lid[k], roof);
+          tri(lid[k], corners[next], lid[next], roof);
+        }
+      }
     }
-    // Also draw roofprints on the flat navigation chart.
+    trace(ctx, rings, true);
+    ctx.save();
+    // Broad contact falloff at the actual footprint, including courtyard walls.
+    ctx.strokeStyle = 'rgba(18,23,32,.22)';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+    ctx.clip('evenodd');
+    ctx.strokeStyle = 'rgba(64,61,55,.75)';
+    ctx.lineWidth = 3.3;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(226,223,208,.95)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
   }
   const geo = new T.BufferGeometry();
   geo.setAttribute('position', new T.Float32BufferAttribute(coords, 3));
@@ -527,6 +519,7 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     shader.fragmentShader =
       skyReflection +
       '\nuniform vec3 sun;uniform float night,tileSize;varying vec4 vFacade; varying vec2 roofUv; uniform sampler2D groundColour;\n' +
+      facadeShader +
       shader.fragmentShader.replace(
         '#include <normal_fragment_begin>',
         `#include <normal_fragment_begin>
@@ -538,33 +531,7 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         float panels=smoothstep(.43,.49,max(grid.x,grid.y))*(1.-smoothstep(.25,1.,max(footprint.x,footprint.y)));
         diffuseColor.rgb=(diffuseColor.rgb*.53+image*.52)*(1.-panels*.20);
       }else if(vFacade.z>0.){
-        float y=vFacade.y,h=vFacade.z,style=vFacade.w;
-        vec2 cell=vec2(vFacade.x,y/(style>2.5?3.8:3.2));
-        vec2 d=max(fwidth(cell),vec2(.012));
-        vec2 f=fract(cell);float fade=1.-smoothstep(.14,.66,max(d.x,d.y));
-        float span=style>2.5?.45:(style>1.5?.35:.26);
-        float pane=(1.-smoothstep(span-d.x,span+d.x,abs(f.x-.5)))*
-          (1.-smoothstep(.31-d.y,.31+d.y,abs(f.y-.54)));
-        if(style==4.)pane=1.-smoothstep(.39-d.y,.39+d.y,abs(f.y-.55));
-        float glass=mix(span*.99,pane,fade)*step(.5,style)*smoothstep(.5,2.8,y)*(1.-smoothstep(h-1.3,h-.45,y));
-        vec3 view=normalize(vViewPosition);
-        vec3 ray=inverseTransformDirection(reflect(-view,normal),viewMatrix);
-        float room=fract(52.982*fract(dot(floor(cell),vec2(.06711,.00584))+h*.01));
-        float tower=step(2.5,style);
-        float column=1.-smoothstep(.04,.085,abs(fract(cell.x*.2)-.5));
-        glass*=1.-.64*column*tower*fade;
-        vec3 tint=mix(vec3(.13,.20,.23),vec3(.048,.13,.175),tower);
-        float reveal=smoothstep(.30,.45,abs(f.y-.54))*fade;
-        diffuseColor.rgb*=mix(vec3(1.-.17*reveal),tint,glass);
-        float fresnel=.11+.32*pow(1.-max(dot(view,normal),0.),3.);
-        vec3 sky=skyLight(ray,vec3(0.,1.,0.),sun);
-        float visibility=smoothstep(.0,min(h,45.),y);
-        vec3 reflection=sky*fresnel*(.48+.52*visibility)*(.74+.45*mix(.5,room,fade));
-        float lit=mix(.135,smoothstep(.69,.98,room)*(.67+.33*fract(room*17.)),fade);
-        vec3 lamp=mix(vec3(.64,.76,.84),vec3(1.,.51,.15),fract(room*7.));
-        totalEmissiveRadiance+=glass*mix(reflection,lit*mix(vec3(.9,.61,.38),lamp,fade)*.62,night);
-        diffuseColor.rgb*=mix(.68,1.,smoothstep(0.,min(12.,h*.45),y));
-        diffuseColor.rgb*=1.-.12*(1.-smoothstep(.1,.52,abs(h-y-.8)))*fade;
+        clad(diffuseColor.rgb,totalEmissiveRadiance,normal,normalize(vViewPosition));
       }`,
       );
   };
@@ -606,6 +573,7 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
   }
   return {
     group,
+    update: detail.update,
     get chart() {
       if (!chartCanvas) drawChart();
       return chartCanvas;
@@ -630,14 +598,9 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     },
     dispose() {
       group.removeFromParent();
-      if (foliage) {
-        foliage.geometry.dispose();
-        foliage.material.dispose();
-        foliage.dispose();
-        trunks.geometry.dispose();
-        trunks.material.dispose();
-        trunks.dispose();
-      }
+      detail.dispose();
+      gallery?.geometry.dispose();
+      gallery?.material.dispose();
       waterMap?.dispose();
       texture.dispose();
       groundGeom.dispose();
@@ -732,6 +695,7 @@ export function streetTiles(scene, index, ground, environment) {
         tiles.delete(k);
         generation++;
       }
+    for (const tile of tiles.values()) tile.update(x - tile.ox, z - tile.oz);
     for (const [k, c] of pending) if (!wanted.has(k)) c.abort();
     for (const [k] of keys) {
       if (pending.size >= 3) break;

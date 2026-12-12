@@ -1,3 +1,4 @@
+import { bridgeCentre, coveredBridge } from './chengdu-bridge.js';
 import * as T from 'three';
 import { project } from './chengdu-geo.js';
 
@@ -49,34 +50,18 @@ export function boundaries(atlas, terrain) {
   }
   return group;
 }
-export function landmarks(scene, terrain, atlas) {
+export function landmarks(scene, terrain, atlas, night) {
   function mesh(geom, color, x, z, h, rotation = 0) {
     const m = new T.Mesh(geom, new T.MeshLambertMaterial({ color }));
     m.position.set(x, terrain.meters(x, z) * relief + h, z);
     m.rotation.y = rotation;
     scene.add(m);
   }
-  // Stylized Anshun covered bridge and the distinctive TV tower east of the square.
-  const bx = 7.96934,
-    bz = 6.20493;
-  const bridgeAxis = -Math.atan2(7981.28 - 7957.39, 6242.95 - 6166.9);
-  mesh(
-    new T.BoxGeometry(0.0168, 3.5 * relief, 0.0797),
-    0xc0ab92,
-    bx,
-    bz,
-    1.75 * relief,
-    bridgeAxis,
-  );
-  mesh(new T.BoxGeometry(0.013, 6 * relief, 0.074), 0xaa7953, bx, bz, 6.5 * relief, bridgeAxis);
-  mesh(
-    new T.BoxGeometry(0.0156, 2.5 * relief, 0.076),
-    0x674b3d,
-    bx,
-    bz,
-    10.75 * relief,
-    bridgeAxis,
-  );
+  const [bx, bz] = bridgeCentre.map((v) => v / 1000);
+  const bridge = coveredBridge(night);
+  bridge.scale.set(0.001, relief, 0.001);
+  bridge.position.set(bx, terrain.meters(bx, bz) * relief, bz);
+  scene.add(bridge);
   const [tx, tz] = project([104.0918, 30.6652]);
   mesh(new T.CylinderGeometry(0.022, 0.045, 0.54, 10), 0xdacabe, tx, tz, 0.27);
   mesh(new T.SphereGeometry(0.088, 16, 10), 0xb4735e, tx, tz, 0.46);

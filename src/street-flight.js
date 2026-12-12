@@ -4,7 +4,7 @@ import { rotatePropeller } from './aircraft.js';
 import { updateControlSurfaces } from './control-surfaces.js';
 import { project, geographic, origin, contains, makeTerrain } from './chengdu-geo.js';
 import { streetTiles, streetRoot, decodeGzip } from './street-tiles.js';
-import { localSky } from './flight-sky.js';
+import { localSky, noiseTexture } from './flight-sky.js';
 import { loadSkyline } from './chengdu-skyline.js';
 import { streetBackdrop } from './street-backdrop.js';
 import { streetChart } from './street-chart.js';
@@ -25,7 +25,7 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
   const credit = document.querySelector('.city-credit');
   credit.href = '/credits.html#streets';
   credit.textContent = '© OpenStreetMap · Overture · Copernicus';
-  const [index, atlas, buffer, model, districts, regionalImage, wave, landscape] =
+  const [index, atlas, buffer, model, districts, regionalImage, wave, landscape, buildingUse] =
     await Promise.all([
       read(streetRoot + 'index.json?districts=2'),
       read('/assets/chengdu/atlas.json'),
@@ -35,6 +35,7 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
       new T.TextureLoader().loadAsync('/assets/chengdu/flight-rgb.webp'),
       new T.TextureLoader().loadAsync('/assets/wave.png'),
       read(streetRoot + 'landscape.gzdata', false).then(decodeGzip),
+      read(streetRoot + 'building-use.gzdata', false).then(decodeGzip),
     ]);
   const heights = new Int16Array(buffer),
     terrain = makeTerrain(atlas, heights),
@@ -55,9 +56,12 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
     wave,
     time,
     landscape,
+    buildingUse,
+    grain: noiseTexture(),
+    light: scene.userData.graphics.tier === 'light',
     lighting: sky.uniforms,
   });
-  const skyline = await loadSkyline(ground, 1, 1);
+  const skyline = await loadSkyline(ground, 1, 1, sky.uniforms.night);
   scene.add(skyline.group);
   scene.add(streetBackdrop(atlas, terrain, heights, regionalImage));
 

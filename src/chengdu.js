@@ -1,4 +1,5 @@
 import * as T from 'three';
+import { gunzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { loadAircraft } from './aircraft-model.js';
 import { rotatePropeller } from './aircraft.js';
 import { updateControlSurfaces } from './control-surfaces.js';
@@ -30,29 +31,53 @@ async function resource(file) {
 }
 export async function createChengdu(renderer, scene, camera, state, notify) {
   const loader = new T.TextureLoader();
-  const [atlas, buffer, surface, flightSurface, centre, model] = await Promise.all([
+  const [atlas, buffer, surface, flightSurface, centre, model, roads] = await Promise.all([
     resource('atlas.json').then((r) => r.json()),
     resource('height.bin').then((r) => r.arrayBuffer()),
     loader.loadAsync(directory + 'surface.webp'),
     loader.loadAsync(directory + 'flight-rgb.webp'),
     loader.loadAsync('/assets/streets-v1/chengdu-rgb.webp'),
     loadAircraft(scene),
+    fetch('/assets/streets-v1/arteries.gzdata')
+      .then((r) => r.arrayBuffer())
+      .then((b) => JSON.parse(strFromU8(gunzipSync(new Uint8Array(b))))),
   ]);
   const heights = new Int16Array(buffer),
     terrain = makeTerrain(atlas, heights);
   const { aircraft, propeller, controls } = model;
   const groundAt = (x, z) => terrain.meters(x / 1000, z / 1000);
-  const skyline = await loadSkyline(groundAt, 0.001, relief);
+  const sky = localSky(scene, false);
+  const skyline = await loadSkyline(groundAt, 0.001, relief, sky.uniforms.night);
   const borders = boundaries(atlas, terrain);
   const land = terrainMesh(atlas, terrain, heights, flightSurface);
   centre.colorSpace = T.SRGBColorSpace;
   centre.anisotropy = 4;
-  const sky = localSky(scene, false);
+  // The centre texture and the street pack share a 12 km frame, north edge at -1200 m.
+  const mask = document.createElement('canvas');
+  mask.width = mask.height = 1536;
+  const ctx = mask.getContext('2d');
+  ctx.scale(mask.width / 12000, mask.height / 12000);
+  ctx.translate(0, 1200);
+  ctx.lineJoin = ctx.lineCap = 'round';
+  for (const [ink, padding] of [
+    ['#406037', 18],
+    ['#fff', 0],
+  ]) {
+    ctx.strokeStyle = ink;
+    for (const [width, x, z, ...line] of roads) {
+      ctx.lineWidth = width + padding;
+      ctx.beginPath();
+      ctx.moveTo(x, z);
+      for (let k = 0; k < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
+      ctx.stroke();
+    }
+  }
   const terrainNoise = noiseTexture();
   const showCentre = { value: 1 };
   land.material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
       centre: { value: centre },
+      streets: { value: new T.CanvasTexture(mask) },
       showCentre,
       landUse: { value: surface },
       grain: { value: terrainNoise },
@@ -65,7 +90,7 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
         '#include <begin_vertex>\ncityUv=vec2(position.x,10.8-position.z)/12.;',
       );
     shader.fragmentShader =
-      'varying vec2 cityUv;uniform sampler2D centre,landUse,grain;uniform float showCentre,dark;\n' +
+      'varying vec2 cityUv;uniform sampler2D centre,landUse,grain,streets;uniform float showCentre,dark;\n' +
       shader.fragmentShader
         .replace(
           '#include <map_fragment>',
@@ -76,16 +101,29 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
       vec2 km=cityUv*12.;
       float fine=texture2D(grain,km*.91).r-.5;
       float coarse=texture2D(grain,km*.17).r-.5;
+      float forest=0., crowns=0.;
       if(showCentre>.5){
         // Resolve the high-frequency albedo left in the source image and soften the acquisition seam.
         vec3 broad=textureLod(map,vMapUv,2.).rgb;
         if(blend>0.) broad=mix(broad,textureLod(centre,cityUv,2.).rgb,blend);
         diffuseColor.rgb=max(vec3(.009),diffuseColor.rgb*1.15-broad*.15);
         diffuseColor.rgb=(diffuseColor.rgb+vec3(.032,.042,.048))*(1.+fine*.31+coarse*.23);
+        vec3 cover=texture2D(landUse,vMapUv).rgb;
+        // Tree cover is class 10 in the existing WorldCover chart. Keep rock and fields clear.
+        forest=1.-smoothstep(.018,.095,length(cover-vec3(.058,.184,.109)));
+        crowns=texture2D(grain,km*.48+fine*.004).r-.5;
+        diffuseColor.rgb*=1.+forest*(.68*crowns+.17*coarse);
+        diffuseColor.rgb=mix(diffuseColor.rgb,diffuseColor.rgb*vec3(.76,1.14,.85),forest*.69);
+        if(blend>0.){
+          vec4 line=texture2D(streets,cityUv);
+          vec3 verge=mix(vec3(.039,.096,.051),vec3(.188,.183,.17),line.b);
+          diffuseColor.rgb=mix(diffuseColor.rgb,verge,blend*line.a*.84);
+          totalEmissiveRadiance+=vec3(1.,.56,.21)*dark*line.b*line.a*blend*(.25+.18*fine);
+        }
         if(dark>.5){
           totalEmissiveRadiance+=vec3(.008,.014,.022);
           // The existing chart encodes OSM arterials in ochre and WorldCover built-up in grey.
-          vec3 cover=texture2D(landUse,vMapUv).rgb;
+
           float road=smoothstep(.13,.44,cover.r-cover.b)*smoothstep(.47,.68,cover.r);
           float built=1.-smoothstep(.035,.12,length(cover-vec3(.44,.445,.38)));
           totalEmissiveRadiance+=vec3(1.,.51,.18)*(road*(.066+.14*coarse)+built*(.013+.62*smoothstep(.27,.48,coarse)));
@@ -97,7 +135,7 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
           `
       #include <normal_fragment_maps>
       if(showCentre>.5){
-        vec3 bump=vec3(fine,.0,coarse)*.32;
+        vec3 bump=vec3(fine+forest*crowns,.0,coarse-forest*crowns)*.32;
         normal=normalize(normal+mat3(viewMatrix)*bump);
       }`,
         )
@@ -116,7 +154,7 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
   surface.colorSpace = T.SRGBColorSpace;
   surface.anisotropy = 4;
   scene.add(land, skyline.group, borders);
-  landmarks(scene, terrain, atlas);
+  landmarks(scene, terrain, atlas, sky.uniforms.night);
   aircraft.scale.setScalar(0.084);
 
   const sun = new T.DirectionalLight(0xffc78c, 2.5),
