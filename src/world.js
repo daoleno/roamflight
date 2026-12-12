@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh';
 import { RADIUS, toPoint } from './geo.js';
-import { cloudMesh } from './flight-sky.js';
+import { globeClouds, skyDome, skyReflection } from './flight-sky.js';
 import { loadAircraft } from './aircraft-model.js';
 
 const asset = (name) => `/assets/${name}`;
@@ -72,15 +72,15 @@ export async function createWorld(renderer, scene, onProgress) {
         vec3 n=normalize(normalize(vNormal)*1.8+normalize(detail)*1.5);
         float light=max(0.,dot(n,sun));
         float day=smoothstep(-.15,.2,dot(up,sun));
-        float ambient=.28;
-        vec3 dayCol=col*(ambient+light*1.45);
+        vec3 ambient=vec3(.32,.40,.53);
+        vec3 dayCol=col*(ambient+light*vec3(2.18,1.53,1.02));
         dayCol*=.72+.28*pow(max(0.,dot(n,up)),3.);
         dayCol=mix(dayCol,vec3(.36,.49,.23),step(abs(vCountry-selected),.25)*.1);
-        vec3 nightCol=col*vec3(.12,.19,.3)+vec3(.002,.006,.014);
+        vec3 nightCol=col*vec3(.12,.19,.3)+vec3(.012,.020,.036);
         vec3 result=mix(nightCol,dayCol,day);
         float dst=distance(cameraPosition,vWorld);
-        float haze=(1.-exp(-dst*.0035))*day;
-        result=mix(result,vec3(.14,.32,.52),haze*.72);
+        float haze=smoothstep(15.,66.,dst)*day*(1.-smoothstep(145.,190.,length(cameraPosition)));
+        result=mix(result,vec3(.69,.61,.57),haze*.68);
         gl_FragColor=vec4(result,1.);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -109,16 +109,17 @@ export async function createWorld(renderer, scene, onProgress) {
       uniforms,
       vertexShader: sharedVertex,
       fragmentShader: `
+      ${skyReflection}
       uniform sampler2D oceanMap,wave,shore;uniform float time,night;uniform vec3 sun;varying vec3 vWorld,vNormal;
       ${geographic}
       void main(){
         vec3 up=normalize(vWorld);vec2 uv=geoUV(up);
         vec3 base=texture2D(oceanMap,uv).rgb;
         float shallow=smoothstep(.14,.6,base.g);
-        vec3 deep=vec3(.027,.17,.48);
-        vec3 shallowCol=vec3(.015,.62,.73);
+        vec3 deep=vec3(.015,.074,.14);
+        vec3 shallowCol=vec3(.025,.31,.33);
         vec3 col=mix(deep,shallowCol,shallow);
-        col=mix(col,base,.38);
+        col=mix(col,base,.22);
         vec3 a=texture2D(wave,uv*vec2(160.,80.)+time*.0012).xyz*2.-1.;
         vec3 b=texture2D(wave,uv*vec2(113.,56.5)-time*.0008).xyz*2.-1.;
         vec3 east=normalize(vec3(up.z,.00001,-up.x));
@@ -126,7 +127,8 @@ export async function createWorld(renderer, scene, onProgress) {
         float detailFade=1.-smoothstep(35.,140.,distance(cameraPosition,vWorld));
         vec3 normal=normalize(up+(east*(a.x+b.x)+north*(a.y+b.y))*.045*detailFade);
         vec3 view=normalize(cameraPosition-vWorld);
-        float spec=pow(max(0.,dot(normal,normalize(sun+view))),85.);
+        float halfAngle=max(0.,dot(normal,normalize(sun+view)));
+        float spec=pow(halfAngle,155.)*.38+pow(halfAngle,1250.)*3.4;
         float light=max(0.,dot(up,sun));
         float day=smoothstep(-.15,.2,dot(up,sun));
         col=col*(.65+light*.7)+spec*vec3(1.,.94,.72)*.65;
@@ -136,9 +138,12 @@ export async function createWorld(renderer, scene, onProgress) {
         float shoreWave=waveCrest*(1.-smoothstep(.005,.023,dst))*smoothstep(0.,.002,dst);
         float foam=(1.-smoothstep(.0005,.0045,dst))*.3+shoreWave*.5;
         col=mix(col,vec3(.59,.87,.86),foam);
-        col=mix(vec3(.002,.012,.031),col,day);
-        float fresnel=pow(1.-max(0.,dot(up,view)),4.);
-        col=mix(col,vec3(.14,.32,.52),fresnel*.3*day);
+        vec3 moon=vec3(.010,.028,.056)+col*vec3(.037,.081,.11)+spec*vec3(.045,.081,.13);
+        col=mix(moon,col,day);
+        float fresnel=.025+.94*pow(1.-clamp(dot(normal,view),0.,1.),4.);
+        vec3 reflection=skyLight(reflect(-view,normal),up,sun);
+        col=mix(col,reflection*mix(.11,1.,day),fresnel);
+        col=mix(col,vec3(.59,.58,.56),smoothstep(24.,61.,distance(cameraPosition,vWorld))*.6*day*(1.-smoothstep(145.,190.,length(cameraPosition))));
         gl_FragColor=vec4(col,1.);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -162,33 +167,12 @@ export async function createWorld(renderer, scene, onProgress) {
   borderGeometry.setAttribute('position', new THREE.BufferAttribute(borderPositions, 3));
   const borders = new THREE.LineSegments(
     borderGeometry,
-    new THREE.LineBasicMaterial({ color: 0x152b31, transparent: true, opacity: 0.78 }),
+    new THREE.LineBasicMaterial({ color: 0x152b31, transparent: true, opacity: 0.38 }),
   );
   scene.add(borders);
 
-  const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(1600, 32, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms: {
-        sun: uniforms.sun,
-        up: { value: new THREE.Vector3(0, 1, 0) },
-        night: uniforms.night,
-      },
-      vertexShader:
-        'varying vec3 vDirection;void main(){vDirection=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
-      fragmentShader: `varying vec3 vDirection;uniform vec3 up,sun;uniform float night;
-      void main(){vec3 d=normalize(vDirection);float h=clamp((dot(d,up)+.7),0.,1.);
-      vec3 day=mix(vec3(.11,.3,.58),vec3(.009,.037,.15),pow(h,.48));
-      float glow=pow(max(0.,dot(d,sun)),70.);day+=vec3(1.,.77,.43)*glow*.65;
-      vec3 col=mix(day,vec3(.001,.003,.009),night);
-      gl_FragColor=vec4(col,1.);
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>}`,
-    }),
-  );
-  scene.add(sky);
+  const sky = skyDome(scene, uniforms, 0);
+  const clouds = globeClouds(scene, sky, RADIUS + 3.7);
   const atmosphere = new THREE.Mesh(
     new THREE.SphereGeometry(101.2, 96, 64),
     new THREE.ShaderMaterial({
@@ -206,15 +190,15 @@ export async function createWorld(renderer, scene, onProgress) {
   );
   scene.add(atmosphere);
 
-  const ambient = new THREE.HemisphereLight(0xe0f5ff, 0x606044, 2.1);
-  const sunlight = new THREE.DirectionalLight(0xfff0cf, 2.7);
+  const ambient = new THREE.HemisphereLight(0xc6deff, 0x606044, 2.1);
+  const sunlight = new THREE.DirectionalLight(0xffd49d, 2.7);
   scene.add(ambient, sunlight);
-  const clouds = createClouds(scene, groundRadius, uniforms);
+
   const ships = createShips(scene, groundRadius);
   const stars = createStars(scene);
   onProgress(78);
 
-  const { aircraft, plane, propeller, controls } = await loadAircraft(scene);
+  const { aircraft, plane, propeller, controls } = await loadAircraft(scene, true);
   const planeShadow = makePlaneShadow(scene);
   onProgress(92);
   const countriesResponse = await fetch(asset('countries.json'));
@@ -227,9 +211,10 @@ export async function createWorld(renderer, scene, onProgress) {
     names,
     borders,
     sky,
+    clouds,
     ambient,
     sunlight,
-    clouds,
+
     ships,
     stars,
     aircraft,
@@ -320,69 +305,6 @@ function seeded(seed = 42) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function createClouds(scene, groundRadius, uniforms) {
-  const random = seeded();
-  const count = 350,
-    puffs = 5;
-  const group = new THREE.Group();
-  const mesh = cloudMesh(count * puffs, uniforms, 0.004);
-  const shadowMaterial = new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    uniforms: { opacity: { value: 0.19 } },
-    vertexShader:
-      'varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*instanceMatrix*vec4(position,1.);}',
-    fragmentShader:
-      'varying vec2 vUv;uniform float opacity;void main(){float d=length(vUv-.5)*2.;gl_FragColor=vec4(.015,.045,.1,(1.-smoothstep(.4,1.,d))*opacity);}',
-  });
-  const shadows = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(1, 1),
-    shadowMaterial,
-    count * puffs,
-  );
-  const dummy = new THREE.Object3D();
-  const q = new THREE.Quaternion();
-  const upAxis = new THREE.Vector3(0, 1, 0),
-    front = new THREE.Vector3(0, 0, 1);
-  for (let i = 0; i < count; i++) {
-    const lon = random() * 360 - 180,
-      lat = (Math.asin(random() * 1.88 - 0.94) * 180) / Math.PI;
-    const up = toPoint(lon, lat),
-      radius = 109 + random() * 3;
-    const height = groundRadius(up);
-    q.setFromUnitVectors(upAxis, up);
-    const spread = 0.5 + random() * 1.1;
-    for (let j = 0; j < puffs; j++) {
-      const local = new THREE.Vector3(
-        (random() - 0.5) * spread * 2,
-        random() * spread * 0.65,
-        (random() - 0.5) * spread,
-      );
-      const s = spread * (0.33 + random() * 0.45);
-      dummy.position.copy(up).multiplyScalar(radius).add(local.applyQuaternion(q));
-      dummy.quaternion.copy(q);
-      dummy.scale.set(s * 1.15, s * 0.82, s);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i * puffs + j, dummy.matrix);
-      const shadowUp = dummy.position.clone().normalize();
-      dummy.position.copy(shadowUp).multiplyScalar(height + 0.055);
-      dummy.quaternion.setFromUnitVectors(front, shadowUp);
-      dummy.scale.set(s * 2.6, s * 2.6, 1);
-      dummy.updateMatrix();
-      shadows.setMatrixAt(i * puffs + j, dummy.matrix);
-    }
-  }
-  mesh.instanceMatrix.needsUpdate = shadows.instanceMatrix.needsUpdate = true;
-  mesh.computeBoundingSphere();
-  shadows.computeBoundingSphere();
-  group.add(mesh, shadows);
-  scene.add(group);
-  group.userData.shadowMaterial = shadowMaterial;
-  return group;
 }
 
 function createShips(scene, groundRadius) {

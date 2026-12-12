@@ -255,7 +255,12 @@ async function examine(mobile) {
     });
     run.cold.readyMs = Date.now() - begin;
     assert.equal(run.cold.external, 0);
-    assert.ok(run.cold.transferred > 1000000 && run.cold.transferred < 3500000);
+    // Keep the original chart budget separate from the 3.17 MB Sentinel-2 flight surface.
+    const imagery = run.cold.resources.filter((r) => r.path === '/assets/chengdu/flight-rgb.webp');
+    assert.equal(imagery.length, 1);
+    assert.ok(imagery[0].transfer > 3000000 && imagery[0].transfer < 3200000);
+    const rest = run.cold.transferred - imagery[0].transfer;
+    assert.ok(rest > 1000000 && rest < 3500000);
     assert.ok(!run.cold.resources.some((r) => r.path.endsWith('terrain.bytes')));
     console.log('PASS', prefix, run.performance, run.cold.transferred);
   } finally {

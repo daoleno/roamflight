@@ -47,6 +47,7 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
   regionalImage.colorSpace = T.SRGBColorSpace;
   regionalImage.anisotropy = 4;
   wave.wrapS = wave.wrapT = T.RepeatWrapping;
+  const sky = localSky(scene, true);
   const time = { value: 0 };
   const tiles = streetTiles(scene, index, ground, {
     terrain,
@@ -54,17 +55,18 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
     wave,
     time,
     landscape,
+    lighting: sky.uniforms,
   });
   const skyline = await loadSkyline(ground, 1, 1);
   scene.add(skyline.group);
   scene.add(streetBackdrop(atlas, terrain, heights, regionalImage));
-  const sky = localSky(scene, true);
-  const sun = new T.DirectionalLight(0xffedcd, 2.55),
-    ambient = new T.HemisphereLight(0xd9edff, 0x646456, 1.15);
+
+  const sun = new T.DirectionalLight(0xffc78c, 2.55),
+    ambient = new T.HemisphereLight(0xb9d8ff, 0x857469, 1.15);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = T.PCFSoftShadowMap;
   sun.castShadow = true;
-  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.mapSize.setScalar(scene.userData.graphics.shadowSize);
   Object.assign(sun.shadow.camera, {
     left: -360,
     right: 360,
@@ -80,7 +82,7 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
   sun.shadow.autoUpdate = false;
   let shadowGeneration = -1;
   scene.add(sun, sun.target, ambient);
-  scene.fog = new T.FogExp2(0xb6d6ed, 0.00028);
+  scene.fog = new T.FogExp2(0xdacfc4, 0.00045);
   const f = { x: 0, z: 0, y: 0, heading: 0, district: '', travelled: 0 },
     cameraPos = new T.Vector3(),
     look = new T.Vector3(),
@@ -91,7 +93,6 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
     custom = false,
     arrived = false,
     smooth = false,
-    wasMap = false,
     elapsedHud = 1,
     speed = 22,
     roof = 0,
@@ -245,14 +246,8 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
   }
   function render(dt, input) {
     if (state.map) {
-      if (!wasMap) chart.open(target);
-      wasMap = true;
       chart.draw(target);
       return;
-    }
-    if (wasMap) {
-      wasMap = false;
-      smooth = false;
     }
     tiles.update(f.x, f.z);
     const rad = Math.PI / 180;
@@ -314,11 +309,11 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
     if (view === 2) camera.up.copy(forward);
     camera.lookAt(look);
     camera.updateMatrixWorld();
-    sky.update(camera, ground, state.night, false, $('cloud-toggle').checked);
+    sky.update(camera, state.elapsed, state.night, false, $('cloud-toggle').checked);
     time.value = state.elapsed;
-    scene.fog.color.setHex(state.night ? 0x233748 : 0xb6d6ed);
-    sun.intensity = state.night ? 0.26 : 2.55;
-    ambient.intensity = state.night ? 0.44 : 1.15;
+    scene.fog.color.setHex(state.night ? 0x233748 : 0xdacfc4);
+    sun.intensity = state.night ? 0.26 : 4.5;
+    ambient.intensity = state.night ? 0.68 : 1.65;
     if (
       shadowGeneration !== tiles.generation ||
       Math.hypot(sun.target.position.x - f.x, sun.target.position.z - f.z) > 70
@@ -342,6 +337,11 @@ export async function createStreetFlight(renderer, scene, camera, state, notify,
     hud,
     reset,
     selectRoute() {},
+    // Initialize before the first input event can reach the search box.
+    onMapChange(open) {
+      if (open) chart.open(target);
+      else smooth = false;
+    },
     inspect() {
       return {
         region: 'chengdu',

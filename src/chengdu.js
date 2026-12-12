@@ -16,7 +16,7 @@ import {
 } from './chengdu-geo.js';
 import { terrainMesh, landmarks, boundaries, relief } from './chengdu-scenery.js';
 
-import { localSky } from './flight-sky.js';
+import { localSky, noiseTexture } from './flight-sky.js';
 import { loadSkyline } from './chengdu-skyline.js';
 
 const $ = (id) => document.getElementById(id);
@@ -47,9 +47,17 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
   const land = terrainMesh(atlas, terrain, heights, flightSurface);
   centre.colorSpace = T.SRGBColorSpace;
   centre.anisotropy = 4;
+  const sky = localSky(scene, false);
+  const terrainNoise = noiseTexture();
   const showCentre = { value: 1 };
   land.material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, { centre: { value: centre }, showCentre });
+    Object.assign(shader.uniforms, {
+      centre: { value: centre },
+      showCentre,
+      landUse: { value: surface },
+      grain: { value: terrainNoise },
+      dark: sky.uniforms.night,
+    });
     shader.vertexShader =
       'varying vec2 cityUv;\n' +
       shader.vertexShader.replace(
@@ -57,28 +65,66 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
         '#include <begin_vertex>\ncityUv=vec2(position.x,10.8-position.z)/12.;',
       );
     shader.fragmentShader =
-      'varying vec2 cityUv;uniform sampler2D centre;uniform float showCentre;\n' +
-      shader.fragmentShader.replace(
-        '#include <map_fragment>',
-        `#include <map_fragment>
+      'varying vec2 cityUv;uniform sampler2D centre,landUse,grain;uniform float showCentre,dark;\n' +
+      shader.fragmentShader
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
       vec2 edge=min(cityUv,1.-cityUv);
       float blend=smoothstep(0.,.065,min(edge.x,edge.y))*showCentre;
       if(blend>0.) diffuseColor.rgb=mix(diffuseColor.rgb,texture2D(centre,cityUv).rgb,blend);
-      diffuseColor.rgb+=showCentre*vec3(.017,.022,.029);`,
-      );
+      vec2 km=cityUv*12.;
+      float fine=texture2D(grain,km*.91).r-.5;
+      float coarse=texture2D(grain,km*.17).r-.5;
+      if(showCentre>.5){
+        // Resolve the high-frequency albedo left in the source image and soften the acquisition seam.
+        vec3 broad=textureLod(map,vMapUv,2.).rgb;
+        if(blend>0.) broad=mix(broad,textureLod(centre,cityUv,2.).rgb,blend);
+        diffuseColor.rgb=max(vec3(.009),diffuseColor.rgb*1.15-broad*.15);
+        diffuseColor.rgb=(diffuseColor.rgb+vec3(.032,.042,.048))*(1.+fine*.31+coarse*.23);
+        if(dark>.5){
+          totalEmissiveRadiance+=vec3(.008,.014,.022);
+          // The existing chart encodes OSM arterials in ochre and WorldCover built-up in grey.
+          vec3 cover=texture2D(landUse,vMapUv).rgb;
+          float road=smoothstep(.13,.44,cover.r-cover.b)*smoothstep(.47,.68,cover.r);
+          float built=1.-smoothstep(.035,.12,length(cover-vec3(.44,.445,.38)));
+          totalEmissiveRadiance+=vec3(1.,.51,.18)*(road*(.066+.14*coarse)+built*(.013+.62*smoothstep(.27,.48,coarse)));
+        }
+      }`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `
+      #include <normal_fragment_maps>
+      if(showCentre>.5){
+        vec3 bump=vec3(fine,.0,coarse)*.32;
+        normal=normalize(normal+mat3(viewMatrix)*bump);
+      }`,
+        )
+        .replace(
+          '#include <fog_fragment>',
+          `
+      #include <fog_fragment>
+      #ifdef USE_FOG
+        // Extra extinction on low sight lines through the basin. Distances here are km.
+        float elevation=(cameraPosition-(vec4(vViewPosition,0.)*viewMatrix).xyz).y;
+        float haze=(1.-exp(-max(0.,vFogDepth-.65)*.074))*exp(-max(elevation-1.,0.)*.13);
+        gl_FragColor.rgb=mix(gl_FragColor.rgb,mix(vec3(.54,.61,.69),vec3(.10,.15,.24),dark),haze*.63*(1.-fogFactor));
+      #endif`,
+        );
   };
   surface.colorSpace = T.SRGBColorSpace;
   surface.anisotropy = 4;
   scene.add(land, skyline.group, borders);
   landmarks(scene, terrain, atlas);
   aircraft.scale.setScalar(0.084);
-  const sky = localSky(scene, false);
-  const sun = new T.DirectionalLight(0xffedcd, 2.5),
-    ambient = new T.HemisphereLight(0xd9edff, 0x646456, 1.15);
+
+  const sun = new T.DirectionalLight(0xffc78c, 2.5),
+    ambient = new T.HemisphereLight(0xb9d8ff, 0x857469, 1.15);
   sun.position.copy(sky.sunDirection);
   scene.add(sun, ambient);
-  const fog = new T.FogExp2(0xb6d6ed, 0.016);
-  const cloudGround = (x, z) => terrain.meters(x, z) * relief;
+  const fog = new T.FogExp2(0xcac6c1, 0.02);
+
   const mapCamera = new T.OrthographicCamera(-1, 1, 1, -1, 0.01, 400);
   mapCamera.up.set(0, 0, -1);
   const chart = $('chart-ink'),
@@ -337,11 +383,11 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
     scene.background = state.map ? mapBackground : null;
     const dark = state.night && !state.map;
 
-    sun.intensity = dark ? 0.35 : 2.5;
-    ambient.intensity = dark ? 0.42 : 1.15;
-    fog.color.setHex(dark ? 0x27384d : 0xb6d6ed);
+    sun.intensity = state.map ? 2.5 : dark ? 0.35 : 4.5;
+    ambient.intensity = state.map ? 1.15 : dark ? 0.62 : 1.95;
+    fog.color.setHex(dark ? 0x27384d : 0xcac6c1);
     if (state.map) {
-      sky.update(camera, cloudGround, false, true, false);
+      sky.update(camera, state.elapsed, false, true, false);
       map();
       renderer.render(scene, mapCamera);
       previousView = -1;
@@ -369,7 +415,7 @@ export async function createChengdu(renderer, scene, camera, state, notify) {
     if (view === 2) camera.up.copy(forward);
     camera.lookAt(cameraLook);
     camera.updateMatrixWorld();
-    sky.update(camera, cloudGround, dark, false, $('cloud-toggle').checked);
+    sky.update(camera, state.elapsed, dark, false, $('cloud-toggle').checked);
     skyline.update(current.x * 1000, current.z * 1000, 16000);
     previousView = view;
     const [tx, tz] = project(point(target()));

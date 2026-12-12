@@ -1,3 +1,4 @@
+import { skyReflection } from './flight-sky.js';
 import * as T from 'three';
 import { gunzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 export const streetRoot = '/assets/streets-v1/';
@@ -77,7 +78,7 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         }
       }
   }
-  const { terrain, regionalImage, wave, time } = environment;
+  const { terrain, regionalImage, wave, time, lighting } = environment;
   const image = regionalImage.image;
   const sx = image.width / ((terrain.right - terrain.left) * 1000),
     sz = image.height / ((terrain.bottom - terrain.top) * 1000);
@@ -95,6 +96,14 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
       size,
       size,
     );
+  // Bake lamp pools along real arterials. Mask B is independent of bank and river coverage.
+  const lamps = document.createElement('canvas');
+  lamps.width = lamps.height = 512;
+  const glow = lamps.getContext('2d');
+  glow.scale(512 / size, 512 / size);
+  glow.strokeStyle = '#0000ff';
+  glow.lineCap = 'round';
+  glow.setLineDash([0.25, 32]);
   // Retain the satellite variation underneath mapped surfaces and use separate chart ink.
   const pavement = {
     path: '#b6a993',
@@ -112,15 +121,28 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         ctx.fillStyle = kind === 'green' ? '#566e42' : land[kind];
         ctx.fill('evenodd');
       } else {
-        ctx.globalAlpha = 0.5;
+        ctx.globalAlpha = kind === 'path' ? 0.49 : 0.84;
         ctx.strokeStyle = pavement[kind];
         ctx.lineWidth = width;
         ctx.stroke();
         if ((kind === 'main' || kind === 'motor') && width >= 8) {
-          ctx.globalAlpha = 0.56;
-          ctx.lineWidth = 0.48;
+          trace(glow, rings, false);
+          for (const [width, strength] of [
+            [24, 0.055],
+            [14, 0.12],
+            [7, 0.32],
+            [3, 1],
+          ]) {
+            glow.globalAlpha = strength;
+            glow.lineWidth = width;
+            glow.stroke();
+          }
+          ctx.globalAlpha = 0.82;
+          ctx.lineWidth = 0.64;
+          ctx.setLineDash([6, 5]);
           ctx.strokeStyle = '#cec6a2';
           ctx.stroke();
+          ctx.setLineDash([]);
         }
       }
     }
@@ -169,27 +191,41 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     }
     ctx.globalAlpha = 1;
   }
-  let foliage;
+  let foliage, trunks;
   if (trees.length) {
     foliage = new T.InstancedMesh(
       new T.IcosahedronGeometry(1, 1),
-      new T.MeshLambertMaterial({ color: 0x69834d }),
+      new T.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
+      trees.length,
+    );
+    const vertices = foliage.geometry.attributes.position;
+    for (let i = 0; i < vertices.count; i++) {
+      const p = new T.Vector3().fromBufferAttribute(vertices, i);
+      p.multiplyScalar(0.98 + 0.14 * Math.sin(p.x * 34 + p.y * 45 + p.z * 63));
+      vertices.setXYZ(i, p.x, p.y, p.z);
+    }
+    trunks = new T.InstancedMesh(
+      new T.CylinderGeometry(0.15, 0.24, 3.8, 5),
+      new T.MeshLambertMaterial({ color: 0x534a3c }),
       trees.length,
     );
     const crown = new T.Object3D();
     for (const [index, [x, z]] of trees.entries()) {
       const radius = 2.6 + Math.abs((x + z) % 11) * 0.11;
-      crown.position.set(x, ground(ox + x, oz + z) + radius + 1.8, z);
+      const base = ground(ox + x, oz + z);
+      trunks.setMatrixAt(index, new T.Matrix4().makeTranslation(x, base + 1.9, z));
+      crown.position.set(x, base + radius + 1.8, z);
       crown.scale.set(radius, radius * 1.14, radius);
       crown.rotation.y = x;
       crown.updateMatrix();
       foliage.setMatrixAt(index, crown.matrix);
+      foliage.setColorAt(index, new T.Color([0x4d633c, 0x667e43, 0x405c44, 0x728249][index % 4]));
     }
     foliage.castShadow = foliage.receiveShadow = true;
-    group.add(foliage);
+    group.add(foliage, trunks);
   }
   let waterMap;
-  if (records.some(([k]) => k === 'water' || k === 'river')) {
+  {
     // Green denotes mapped water, red its bank. Omit artificial clipping edges at tile borders.
     const mask = document.createElement('canvas');
     mask.width = mask.height = 512;
@@ -243,6 +279,10 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         if (kind === 'deck') m.fill('evenodd');
         else m.stroke();
       }
+    m.resetTransform();
+    m.globalCompositeOperation = 'lighter';
+    m.drawImage(lamps, 0, 0);
+    lamps.width = 1;
     waterMap = new T.CanvasTexture(mask);
   }
   const groundGeom = new T.PlaneGeometry(size, size, 8, 8);
@@ -260,38 +300,46 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     new T.MeshLambertMaterial({ map: texture, polygonOffset: true, polygonOffsetFactor: -2 }),
   );
   floor.receiveShadow = true;
-  if (waterMap)
-    floor.material.onBeforeCompile = (shader) => {
-      Object.assign(shader.uniforms, {
-        riverMask: { value: waterMap },
-        waves: { value: wave },
-        flightTime: time,
-      });
-      shader.vertexShader =
-        'varying vec3 groundWorld;\n' +
-        shader.vertexShader.replace(
-          '#include <begin_vertex>',
-          '#include <begin_vertex>\ngroundWorld=(modelMatrix*vec4(position,1.)).xyz;',
-        );
-      shader.fragmentShader =
-        'varying vec3 groundWorld;uniform sampler2D riverMask,waves;uniform float flightTime;\n' +
-        shader.fragmentShader.replace(
-          '#include <map_fragment>',
-          `#include <map_fragment>
-      vec2 bank=texture2D(riverMask,vMapUv).rg;
+  floor.material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, {
+      riverMask: { value: waterMap },
+      waves: { value: wave },
+      flightTime: time,
+      sun: lighting.sun,
+      night: lighting.night,
+    });
+    shader.vertexShader =
+      'varying vec3 groundWorld;\n' +
+      shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\ngroundWorld=(modelMatrix*vec4(position,1.)).xyz;',
+      );
+    shader.fragmentShader =
+      skyReflection +
+      '\nvarying vec3 groundWorld;uniform sampler2D riverMask,waves;uniform float flightTime,night;uniform vec3 sun;\n' +
+      shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+      vec3 bank=texture2D(riverMask,vMapUv).rgb;
+      float grain=texture2D(waves,groundWorld.xz*.057).x-.5;
+      diffuseColor.rgb*=1.+grain*.43;
+      totalEmissiveRadiance+=vec3(.51,.28,.115)*night*bank.b*(1.-bank.g);
       if(bank.g>.01){
         vec2 uv=groundWorld.xz;
         vec2 ripple=(texture2D(waves,uv/38.+flightTime*.006).rg+texture2D(waves,uv/21.-flightTime*.004).rg-1.);
         vec3 viewDir=normalize(cameraPosition-groundWorld);
-        float fresnel=pow(1.-clamp(viewDir.y,0.,1.),3.);
-        vec3 normal=normalize(vec3(ripple.x*.12,1.,ripple.y*.12));
-        float glint=pow(max(dot(normal,normalize(viewDir+normalize(vec3(-.84,.88,.38)))),0.),60.);
-        vec3 river=mix(vec3(.026,.122,.133),vec3(.081,.208,.185),bank.r);
-        river=mix(river,vec3(.19,.34,.48),fresnel*.52)+ripple.x*.016+vec3(.63,.59,.46)*glint;
+        vec3 n=normalize(vec3(ripple.x*.18,1.,ripple.y*.18));
+        float fresnel=.045+.87*pow(1.-clamp(dot(n,viewDir),0.,1.),4.);
+        vec3 reflected=reflect(-viewDir,n);
+        float glint=pow(max(dot(reflected,sun),0.),220.);
+        vec3 river=mix(vec3(.014,.070,.077),vec3(.075,.16,.126),bank.r);
+        float fringe=smoothstep(.53,.85,bank.r)*smoothstep(.08,.33,ripple.x+ripple.y);
+        river=mix(river,vec3(.34,.39,.37),fringe);
+        totalEmissiveRadiance+=bank.g*(1.-night*.95)*(fresnel*skyLight(reflected,vec3(0.,1.,0.),sun)+vec3(1.4,.87,.46)*glint);
         diffuseColor.rgb=mix(diffuseColor.rgb,river,bank.g);
       }`,
-        );
-    };
+      );
+  };
   group.add(floor);
   const coords = [],
     colors = [],
@@ -444,6 +492,10 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
     if (!bridge) {
       trace(ctx, rings, true);
       ctx.save();
+      // Broad contact falloff at the actual footprint, including courtyard walls.
+      ctx.strokeStyle = 'rgba(18,23,32,.22)';
+      ctx.lineWidth = 7;
+      ctx.stroke();
       ctx.clip('evenodd');
       ctx.strokeStyle = 'rgba(64,61,55,.75)';
       ctx.lineWidth = 3.3;
@@ -462,6 +514,8 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
   const material = new T.MeshLambertMaterial({ vertexColors: true, side: T.DoubleSide });
   geo.setAttribute('facade', new T.Float32BufferAttribute(facade, 4));
   material.onBeforeCompile = (shader) => {
+    shader.uniforms.night = lighting.night;
+    shader.uniforms.sun = lighting.sun;
     shader.uniforms.groundColour = { value: texture };
     shader.uniforms.tileSize = { value: size };
     shader.vertexShader =
@@ -471,13 +525,18 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         '#include <begin_vertex>\nvFacade=facade;roofUv=vec2(position.x/tileSize,1.-position.z/tileSize);',
       );
     shader.fragmentShader =
-      'varying vec4 vFacade; varying vec2 roofUv; uniform sampler2D groundColour;\n' +
+      skyReflection +
+      '\nuniform vec3 sun;uniform float night,tileSize;varying vec4 vFacade; varying vec2 roofUv; uniform sampler2D groundColour;\n' +
       shader.fragmentShader.replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
+        '#include <normal_fragment_begin>',
+        `#include <normal_fragment_begin>
       if(vFacade.z==0. && vFacade.w>0.){
         vec3 image=texture2D(groundColour,roofUv).rgb;
-        diffuseColor.rgb=diffuseColor.rgb*.64+image*.43;
+        vec2 metres=roofUv*tileSize;
+        vec2 grid=abs(fract(metres/6.)-.5);
+        vec2 footprint=fwidth(metres);
+        float panels=smoothstep(.43,.49,max(grid.x,grid.y))*(1.-smoothstep(.25,1.,max(footprint.x,footprint.y)));
+        diffuseColor.rgb=(diffuseColor.rgb*.53+image*.52)*(1.-panels*.20);
       }else if(vFacade.z>0.){
         float y=vFacade.y,h=vFacade.z,style=vFacade.w;
         vec2 cell=vec2(vFacade.x,y/(style>2.5?3.8:3.2));
@@ -488,10 +547,22 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
           (1.-smoothstep(.31-d.y,.31+d.y,abs(f.y-.54)));
         if(style==4.)pane=1.-smoothstep(.39-d.y,.39+d.y,abs(f.y-.55));
         float glass=mix(span*.99,pane,fade)*step(.5,style)*smoothstep(.5,2.8,y)*(1.-smoothstep(h-1.3,h-.45,y));
-        vec3 reflection=mix(vec3(.22,.31,.36),vec3(.52,.68,.75),smoothstep(0.,h,y));
-        float vertical=1.-smoothstep(.06,.12,abs(fract(cell.x*.20)-.5));
-        if(style>2.5)glass*=1.-.62*vertical*fade;
-        diffuseColor.rgb*=mix(vec3(1.),reflection,glass);
+        vec3 view=normalize(vViewPosition);
+        vec3 ray=inverseTransformDirection(reflect(-view,normal),viewMatrix);
+        float room=fract(52.982*fract(dot(floor(cell),vec2(.06711,.00584))+h*.01));
+        float tower=step(2.5,style);
+        float column=1.-smoothstep(.04,.085,abs(fract(cell.x*.2)-.5));
+        glass*=1.-.64*column*tower*fade;
+        vec3 tint=mix(vec3(.13,.20,.23),vec3(.048,.13,.175),tower);
+        float reveal=smoothstep(.30,.45,abs(f.y-.54))*fade;
+        diffuseColor.rgb*=mix(vec3(1.-.17*reveal),tint,glass);
+        float fresnel=.11+.32*pow(1.-max(dot(view,normal),0.),3.);
+        vec3 sky=skyLight(ray,vec3(0.,1.,0.),sun);
+        float visibility=smoothstep(.0,min(h,45.),y);
+        vec3 reflection=sky*fresnel*(.48+.52*visibility)*(.74+.45*mix(.5,room,fade));
+        float lit=mix(.135,smoothstep(.69,.98,room)*(.67+.33*fract(room*17.)),fade);
+        vec3 lamp=mix(vec3(.64,.76,.84),vec3(1.,.51,.15),fract(room*7.));
+        totalEmissiveRadiance+=glass*mix(reflection,lit*mix(vec3(.9,.61,.38),lamp,fade)*.62,night);
         diffuseColor.rgb*=mix(.68,1.,smoothstep(0.,min(12.,h*.45),y));
         diffuseColor.rgb*=1.-.12*(1.-smoothstep(.1,.52,abs(h-y-.8)))*fade;
       }`,
@@ -563,6 +634,9 @@ async function makeTile(i, j, size, records, ground, imagery, environment, yield
         foliage.geometry.dispose();
         foliage.material.dispose();
         foliage.dispose();
+        trunks.geometry.dispose();
+        trunks.material.dispose();
+        trunks.dispose();
       }
       waterMap?.dispose();
       texture.dispose();

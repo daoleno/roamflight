@@ -1,4 +1,5 @@
 import './style.css';
+import { graphicsProfile, pixelLimit, adaptRatio } from './graphics.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
@@ -69,7 +70,8 @@ function setIcon(id, name) {
 const canvas = $('world');
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 3000);
-let renderer, world, region;
+let renderer, world, region, profile;
+const resolutionLimit = () => pixelLimit(profile, innerWidth, innerHeight, devicePixelRatio);
 const params = new URLSearchParams(location.search);
 const state = {
   ready: false,
@@ -151,16 +153,22 @@ function failure(error, key = 'errors.startup') {
 
 async function start() {
   try {
+    const hardware = {
+      touch: matchMedia('(pointer: coarse)').matches,
+      cores: navigator.hardwareConcurrency,
+      memory: navigator.deviceMemory,
+    };
     renderer = new THREE.WebGLRenderer({
       canvas,
-      // Street flight already filters facade detail, river textures and shadows. Per-sample
-      // rasterization is particularly expensive where those surfaces overlap at low altitude.
-      antialias: params.get('region') !== 'chengdu' || params.get('mode') === 'region',
+      antialias:
+        graphicsProfile(hardware).tier === 'high' || (hardware.touch && devicePixelRatio === 1),
       alpha: false,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
-    renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+    profile = graphicsProfile({ ...hardware, textureSize: renderer.capabilities.maxTextureSize });
+    scene.userData.graphics = profile;
+    renderer.setPixelRatio(resolutionLimit());
     renderer.setSize(innerWidth, innerHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.04;
@@ -209,6 +217,7 @@ async function start() {
         if (region)
           return {
             ready: state.ready,
+            graphics: profile.tier,
             paused: state.paused,
             map: state.map,
             view: state.view,
@@ -221,6 +230,7 @@ async function start() {
         return {
           region: 'world',
           ready: state.ready,
+          graphics: profile.tier,
           locale: getLocale(),
           paused: state.paused,
           map: state.map,
@@ -361,7 +371,10 @@ function toggleMap() {
   document.body.classList.toggle('map-mode', state.map);
   $('globe').setAttribute('aria-pressed', String(state.map));
   $('drop').disabled = state.map;
-  if (region) return;
+  if (region) {
+    region.onMapChange?.(state.map);
+    return;
+  }
   if (state.map) {
     const right = state.up.clone().cross(state.forward).normalize();
     camera.position
@@ -374,11 +387,11 @@ function toggleMap() {
     orbit.update();
     world.sky.visible = false;
     scene.background = new THREE.Color(0x101d2c);
-    world.clouds.visible = false;
+    world.clouds.visible = world.sky.material.uniforms.cloudCover.value = false;
   } else {
     world.sky.visible = true;
     scene.background = null;
-    world.clouds.visible = $('cloud-toggle').checked;
+    world.clouds.visible = world.sky.material.uniforms.cloudCover.value = $('cloud-toggle').checked;
     cameraInitialized = false;
   }
 }
@@ -400,6 +413,7 @@ function dropPackage() {
   if (region || !state.ready || state.paused || state.map || state.elapsed - state.lastDrop < 1.2)
     return;
   state.lastDrop = state.elapsed;
+  $('drop').disabled = true;
   state.totalDropped++;
   const item = createPackage(scene, state.up, state.forward, world.groundRadius);
   item.radius = state.radius - 0.8;
@@ -540,20 +554,17 @@ function updateLighting(dt) {
   const night = state.night ? 1 : 0;
   world.uniforms.night.value = THREE.MathUtils.damp(world.uniforms.night.value, night, 1.7, dt);
   const n = world.uniforms.night.value;
-  const sun = state.up
-    .clone()
-    .multiplyScalar(1.1 - 2.5 * n)
-    .addScaledVector(state.forward, 0.35)
-    .addScaledVector(right, -0.7)
+  const sun = headingVector(state.up, 141)
+    .addScaledVector(state.up, 0.57 - 2.2 * n)
     .normalize();
   world.uniforms.sun.value.copy(sun);
   world.sunlight.position.copy(sun).multiplyScalar(300);
   world.sunlight.intensity = 2.7 * (1 - n) + 0.22 * n;
-  world.ambient.intensity = 2.0 * (1 - n) + 0.25 * n;
+  world.ambient.intensity = 2.0 * (1 - n) + 0.63 * n;
   world.sky.material.uniforms.up.value.copy(state.up);
   world.sky.position.copy(camera.position);
   world.stars.material.opacity = n;
-  world.clouds.userData.shadowMaterial.uniforms.opacity.value = 0.22 * (1 - n);
+
   world.planeShadow.material.opacity = 0.27 * (1 - n);
 }
 
@@ -658,7 +669,7 @@ function flightInput() {
 // Keep the instruments at CSS resolution. Adjust only the 3D buffer after sustained slow frames.
 let sampleStart = 0,
   sampleFrames = 0;
-function adjustRegionalResolution(now) {
+function adjustResolution(now) {
   if (state.paused || state.map) {
     sampleStart = 0;
     sampleFrames = 0;
@@ -672,14 +683,8 @@ function adjustRegionalResolution(now) {
   const duration = now - sampleStart;
   if (duration < 1800) return;
   const mean = duration / sampleFrames;
-  const ratio = renderer.getPixelRatio(),
-    ceiling = Math.min(devicePixelRatio, 1.5);
-  const next =
-    mean > 41
-      ? Math.max(Math.min(0.75, ceiling), ratio - 0.25)
-      : mean < 18
-        ? Math.min(ceiling, ratio + 0.125)
-        : ratio;
+  const ratio = renderer.getPixelRatio();
+  const next = adaptRatio(profile, mean, ratio, resolutionLimit());
   if (next !== ratio) renderer.setPixelRatio(next);
   sampleStart = now;
   sampleFrames = 0;
@@ -688,8 +693,8 @@ function frame(now) {
   const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
   last = now;
   const input = flightInput();
+  adjustResolution(now);
   if (region) {
-    adjustRegionalResolution(now);
     region.render(dt, input);
     audio.update({
       speed: state.speed,
@@ -746,7 +751,7 @@ function frame(now) {
       basis.makeBasis(shadowRight, shadowForward, shadowUp),
     );
   }
-  world.clouds.rotation.y = state.elapsed * 0.00012;
+
   world.atmosphere.visible = state.map;
   if (!state.paused) {
     hudElapsed += dt;
@@ -819,7 +824,9 @@ $('throttle').oninput = (e) => {
   state.throttle = Number(e.target.value);
 };
 $('cloud-toggle').onchange = (e) => {
-  if (world) world.clouds.visible = e.target.checked && !state.map;
+  if (world)
+    world.clouds.visible = world.sky.material.uniforms.cloudCover.value =
+      e.target.checked && !state.map;
 };
 $('border-toggle').onchange = (e) => {
   if (world) world.borders.visible = e.target.checked;
@@ -935,6 +942,7 @@ window.addEventListener('resize', () => {
   if (!renderer) return;
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(resolutionLimit());
   renderer.setSize(innerWidth, innerHeight);
   cameraInitialized = false;
 });
